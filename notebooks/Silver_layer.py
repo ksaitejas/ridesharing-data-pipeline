@@ -1,29 +1,33 @@
 # Databricks notebook source
+# Silver Layer - Data Quality & Transformation
+# Clean, standardize, and prepare data for analytics
+
 from pyspark.sql import SparkSession
 from pyspark.sql.functions import *
 from pyspark.sql.types import *
 from pyspark.sql.window import Window
-import numpy as np
-import pandas as pd
-from pyspark.sql.functions import to_timestamp
-from pyspark.sql.functions import col
+from pyspark.sql.functions import to_timestamp, col
 
 
 
 
 # COMMAND ----------
 
-spark = SparkSession.builder.appName("Silver_layer").getOrCreate()
+spark = SparkSession.builder.appName("Silver_Layer_Transformation").getOrCreate()
 silver_df = spark.read.format("delta").table("ride_catalogue.default.bronze_ridesharing")
 
 # COMMAND ----------
 
+# Step 1: Remove exact duplicates based on trip_id (business key)
+# Ensures idempotency - safe to re-run without data duplication
 silver_df = silver_df.dropDuplicates(["trip_id"])
 
 
 # COMMAND ----------
-
-# DBTITLE 1,Cell 4
+# DBTITLE 1,Null Handling Strategy
+# Step 2: Handle missing values with business logic
+# Critical fields: Drop records (data integrity requirement)
+# Optional fields: Intelligent defaults or imputation
 silver_df = silver_df.dropna(subset=["trip_id","rider_id","driver_id"])
 silver_df = silver_df.fillna({"cancellation_reason":"No_Reason",
                               "promo_code":"No_Promo",
@@ -48,17 +52,30 @@ silver_df = silver_df.fillna({"cancellation_reason":"No_Reason",
 
 # COMMAND ----------
 
-silver_df = silver_df.filter((col("total_fare")>0)&(col("distance_km")>0)&(col("trip_duration_mins")>0))
+# Step 3: Apply business rule filters
+# Remove invalid transactions (negative or zero values indicate data quality issues)
+silver_df = silver_df.filter(
+    (col("total_fare") > 0) & 
+    (col("distance_km") > 0) & 
+    (col("trip_duration_mins") > 0)
+)
 
 # COMMAND ----------
 
-silver_df = silver_df.withColumn("vehicle_type",lower(col("vehicle_type")))\
-                     .withColumn("payment_type",lower(col("payment_type")))\
-                     .withColumn("ride_status",lower(col("ride_status")))
+# Step 4: Text standardization for consistent analytics
+# Lowercase transformation ensures case-insensitive grouping
+silver_df = silver_df \
+    .withColumn("vehicle_type", lower(col("vehicle_type"))) \
+    .withColumn("payment_type", lower(col("payment_type"))) \
+    .withColumn("ride_status", lower(col("ride_status")))
 
 # COMMAND ----------
 
-silver_df = silver_df.filter(col("driver_rating").between(1,5)&(col("rider_rating").between(1,5)))
+# Step 5: Rating validation (business constraint: 1-5 scale)
+silver_df = silver_df.filter(
+    col("driver_rating").between(1, 5) & 
+    col("rider_rating").between(1, 5)
+)
 
 # COMMAND ----------
 
@@ -67,8 +84,9 @@ silver_df = silver_df.filter(col("driver_rating").between(1,5)&(col("rider_ratin
 
 
 # COMMAND ----------
-
-# DBTITLE 1,Cell 10
+# DBTITLE 1,Geospatial Data Imputation
+# Step 6: Handle missing coordinates with mean imputation
+# Alternative: could use median or more sophisticated spatial algorithms
 pickup_lat_mean  = silver_df.select(mean("pickup_lat")).collect()[0][0]
 pickup_lng_mean  = silver_df.select(mean("pickup_lng")).collect()[0][0]
 dropoff_lat_mean = silver_df.select(mean("dropoff_lat")).collect()[0][0]
@@ -78,10 +96,13 @@ silver_df = silver_df.fillna({"pickup_lat":pickup_lat_mean,"pickup_lng":pickup_l
 
 # COMMAND ----------
 
-silver_df = silver_df.withColumn("pickup_lat", round(col("pickup_lat"), 6))
-silver_df = silver_df.withColumn("pickup_lng", round(col("pickup_lng"), 6))
-silver_df = silver_df.withColumn("dropoff_lat", round(col("dropoff_lat"), 6))
-silver_df = silver_df.withColumn("dropoff_lng", round(col("dropoff_lng"), 6))
+# Step 7: Standardize geospatial precision (6 decimal places ≈ 0.11m accuracy)
+# Reduces storage footprint while maintaining sufficient precision for analytics
+silver_df = silver_df \
+    .withColumn("pickup_lat", round(col("pickup_lat"), 6)) \
+    .withColumn("pickup_lng", round(col("pickup_lng"), 6)) \
+    .withColumn("dropoff_lat", round(col("dropoff_lat"), 6)) \
+    .withColumn("dropoff_lng", round(col("dropoff_lng"), 6))
 
 # COMMAND ----------
 
@@ -97,8 +118,9 @@ silver_df.dtypes
 # silver_df.select([count(when(col(c).isNull(), c)).alias(c) for c in silver_df.columns]).display()
 
 # COMMAND ----------
-
-# DBTITLE 1,Cell 17
+# DBTITLE 1,Pricing Data Imputation
+# Step 8: Handle missing pricing fields
+# Use median for base_fare (robust to outliers), mean for surge_multiplier
 base_fare_median = float(silver_df.approxQuantile("base_fare", [0.5], 0.0)[0])
 surge_multiplier_mean = float(silver_df.select(mean("surge_multiplier")).collect()[0][0])
 
@@ -106,25 +128,35 @@ silver_df = silver_df.fillna({"base_fare": base_fare_median, "surge_multiplier":
 
 # COMMAND ----------
 
+# Step 9: Round surge multiplier for cleaner aggregations
 silver_df = silver_df.withColumn("surge_multiplier", round(col("surge_multiplier"), 1))
-
 
 # COMMAND ----------
 
+# Schema verification after transformations
 silver_df.printSchema()
 
 # COMMAND ----------
 
+# Data preview for quality check
 silver_df.display()
 
 # COMMAND ----------
 
-silver_df = silver_df.withColumn("surge_zone", lower(col("surge_zone"))) \
-                     .withColumn("pickup_location", lower(col("pickup_location"))) \
-                     .withColumn("dropoff_location", lower(col("dropoff_location"))) \
-                     .withColumn("os_platform", lower(col("os_platform"))) \
-                     .withColumn("promo_code", lower(col("promo_code")))
+# Step 10: Additional text standardization for categorical fields
+silver_df = silver_df \
+    .withColumn("surge_zone", lower(col("surge_zone"))) \
+    .withColumn("pickup_location", lower(col("pickup_location"))) \
+    .withColumn("dropoff_location", lower(col("dropoff_location"))) \
+    .withColumn("os_platform", lower(col("os_platform"))) \
+    .withColumn("promo_code", lower(col("promo_code")))
 
 # COMMAND ----------
 
-silver_df.write.format("delta").mode("overwrite").saveAsTable("ride_catalogue.default.silver_ridesharing")
+# Persist cleaned data to Silver layer
+# Mode: overwrite ensures idempotency for scheduled pipeline runs
+silver_df.write \
+    .format("delta") \
+    .mode("overwrite") \
+    .option("overwriteSchema", "true") \
+    .saveAsTable("ride_catalogue.default.silver_ridesharing")
